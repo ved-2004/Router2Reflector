@@ -1,0 +1,343 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.misc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage[most]{tcolorbox}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{ink}{HTML}{1F2937}
+\definecolor{accent}{HTML}{2563EB}
+\definecolor{warn}{HTML}{B45309}
+\definecolor{bad}{HTML}{B91C1C}
+\definecolor{good}{HTML}{15803D}
+\definecolor{soft}{HTML}{EEF2FF}
+\definecolor{codebg}{HTML}{F6F8FA}
+\definecolor{gray1}{HTML}{6B7280}
+
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,citecolor=accent}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codebg},
+  frame=single, rulecolor=\color{codebg},
+  framesep=4pt, xleftmargin=6pt, xrightmargin=6pt,
+  keywordstyle=\color{accent}\bfseries,
+  commentstyle=\color{gray1}\itshape,
+  stringstyle=\color{warn},
+  showstringspaces=false, columns=fullflexible, keepspaces=true,
+  language=Python
+}
+
+\newtcolorbox{tldr}{colback=soft,colframe=accent,boxrule=0.6pt,arc=2pt,left=8pt,right=8pt,top=6pt,bottom=6pt}
+\newtcolorbox{lesson}[1]{colback=white,colframe=good,boxrule=0.6pt,arc=2pt,left=8pt,right=8pt,top=4pt,bottom=4pt,
+  title={\small\bfseries #1},coltitle=white,colbacktitle=good,fonttitle=\small}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\newcommand{\pp}{\,pp}
+
+\title{\vspace{-1.2cm}\textbf{Our RAG Never Retrieved Anything}\\[4pt]
+\large Auditing a Router--RAG--Reflector pipeline for LLM question answering,\\
+and what selective retrieval, self-reflection and uncertainty actually buy you}
+\author{Ved Chadderwala\\[2pt]
+\small \href{https://github.com/ved-2004/Router2Reflector}{github.com/ved-2004/Router2Reflector}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-0.6cm}
+
+\begin{tldr}
+\textbf{TL;DR.}
+In a course project, our team built R2R: a \emph{Router} that decides when an LLM should retrieve,
+a \emph{RAG} module that adds Wikipedia context, and a \emph{Reflector} that re-checks uncertain answers.
+Our headline result was that selective retrieval \emph{matched} no-retrieval accuracy while making 49--67\% fewer retrieval calls.
+When I audited the code months later, I found that \textbf{retrieval had never returned a single passage}:
+Wikipedia rejected our HTTP client with a 403, and a bare \texttt{except: pass} hid it.
+I then fixed retrieval and re-ran everything (4 model sizes, 6 benchmarks, about 19 retrieval designs, 10 pipelines). The results:
+\begin{itemize}[leftmargin=14pt]
+  \item \textbf{With real retrieval, RAG hurts.} Always-on context costs 0.8--6.4 accuracy points on average. Context breaks about 2.5$\times$ as many answers as it fixes.
+  \item \textbf{Better retrievers don't fix it.} Dense, reranked, option-aware, a 24.4M-snippet medical corpus and generate-then-read all lose. Gates fitted on Validation only bring the loss back to about zero.
+  \item \textbf{Reflection barely changes answers.} It flips 1.3--8.3\% of them, and no pipeline beats answering directly.
+  \item \textbf{What works is detection.} The entropy of the answer distribution from one forward pass flags wrong answers with AUROC 0.83--0.91. From 7B up, the most confident half of answers is 99--100\% correct.
+\end{itemize}
+\end{tldr}
+
+\section{The system}
+
+The project asks a practical question: \emph{when should a language model trust its own answer, and when should it look something up or think again?}
+We scoped it to multiple-choice QA so that confidence is easy to measure: the model emits a single option letter,
+and we read the probability it gives to each letter at the first generated token.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=6mm and 7mm,
+  box/.style={draw=ink, rounded corners=2pt, align=center, font=\small, minimum height=9mm, inner sep=4pt, fill=white},
+  dec/.style={draw=accent, rounded corners=2pt, align=center, font=\small, minimum height=9mm, inner sep=4pt, fill=soft},
+  arr/.style={-{Stealth[length=2mm]}, draw=ink},
+]
+\node[box] (q) {Question\\+ options};
+\node[box, right=of q] (d) {Direct pass\\\scriptsize label probs, entropy $H$};
+\node[dec, right=of d] (r) {Router\\\scriptsize will it fail?};
+\node[box, right=10mm of r] (g) {Retrieve\\\scriptsize Wikipedia / corpus};
+\node[box, right=of g] (f) {Reflect\\\scriptsize re-ask, label-only};
+\node[dec, below=9mm of f] (a) {Answer or\\abstain};
+\draw[arr] (q) -- (d);
+\draw[arr] (d) -- (r);
+\draw[arr] (r) -- node[below,font=\scriptsize,yshift=-1mm]{flagged} (g);
+\draw[arr] (g) -- (f);
+\draw[arr] (f) -- (a);
+\draw[arr] (r.south) |- node[pos=0.25,left,font=\scriptsize]{confident} (a.west);
+\node[draw=bad, dashed, rounded corners=2pt, font=\scriptsize, text=bad, align=center, above=5mm of g] (bug) {HTTP 403 $\rightarrow$ \texttt{[]}\\(silently, every time)};
+\draw[-{Stealth[length=1.6mm]}, draw=bad, dashed] (bug) -- (g);
+\end{tikzpicture}
+\caption{The combined R2R design. Every component reads the same signal, the model's distribution over answer letters. None of them retrains the model. The red box shows where the original pipeline failed.}
+\end{figure}
+
+\textbf{Setup.} 3,000 questions, 500 each from MMLU, AQUA-RAT, ReClor, ARC-Easy, MedQA and SciQ, split 2,400 Train / 300 Validation / 300 Test (50 per source in each held-out split).
+Models: Qwen2.5-3B/7B/14B/32B-Instruct in 4-bit NF4, greedy decoding, label-only output.
+Direct-pass Test accuracy is 71.3 / 75.3 / 84.0 / 88.7\%.
+All thresholds, gates and classifiers are fitted on Train or Validation and applied once to Test.
+Every $\Delta$ below is against the direct pass on the same questions, with 95\% paired-bootstrap intervals (2,000 resamples).
+On Test, 1 point is 3 questions.
+
+\textbf{Who did what.} The course project (USC CSCI~544, Spring 2026) was a team of five:
+Xiao Li and Parth Gosar built the Router, Purav Sanghavi built the RAG pipeline and the data splits,
+and Akash Ravi and I built the Reflector. The audit and the follow-up experiments described below are my own work from November 2026.
+
+\section{The bug: a 403 that looked like a result}
+
+Our course report said that Router-RAG matched no-RAG accuracy at every model size while skipping 49--67\% of retrievals.
+That is exactly what you would expect if retrieval is working and the router is good.
+It is \emph{also} exactly what you get if retrieval returns nothing at all.
+
+The search call used a bare \texttt{requests.get} with no \texttt{User-Agent} header.
+Wikipedia answers that with HTTP 403. The code only handled status 200, and the whole function was wrapped in a silent exception handler:
+
+\begin{lstlisting}
+def search_wikipedia(self, query):
+    results = []
+    try:
+        resp = requests.get("https://en.wikipedia.org/w/api.php",
+                            params=params, timeout=10)   # no User-Agent -> 403
+        if resp.status_code == 200:                       # never true
+            ...
+    except Exception:
+        pass                                              # and nothing is logged
+    return results                                        # always []
+\end{lstlisting}
+
+So every ``retrieval'' produced an empty context. The prompt with context was the same as the prompt without it,
+and of course accuracy matched. The ``retrievals saved'' were calls that would have returned nothing anyway.
+
+The fix is ordinary: send a \texttt{User-Agent}, log non-200 responses, count failures, and back off on 429/5xx responses using \texttt{Retry-After}.
+Two more problems appeared once requests actually went through:
+\begin{itemize}[leftmargin=14pt]
+  \item \textbf{Title-prefix search finds little.} Even with working HTTP, only 6.3\% of Test questions got a passage past the relevance filter. MediaWiki full-text search got 82\%.
+  \item \textbf{The live API throttles to about 10 requests per minute.} That made full runs impractical, so I built offline indexes from the 2023-11-01 English Wikipedia dump instead (33.1M chunks, BM25 and dense \texttt{bge-base}).
+\end{itemize}
+
+The audit also found a smaller leak: the Reflector's confidence thresholds had been computed on the Test set. They now come from Validation.
+The direct-pass and blind-gate numbers reproduced within 1--2 questions. The RAG result did not.
+
+\begin{lesson}{Lesson 1: log your retrieval hit rate}
+A RAG system that retrieves nothing still produces fluent, plausible output, and a selective-RAG system that retrieves nothing looks \emph{free}.
+Report the share of queries that return a passage, and the share whose passage contains the answer, next to every accuracy number.
+Never write \texttt{except: pass} around I/O.
+\end{lesson}
+
+\section{With retrieval working, RAG hurts}
+
+I re-ran every component on every question (direct, four reflection styles, four RAG variants, reflection with evidence),
+then simulated each pipeline offline with thresholds fitted on Validation.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lrrrrr}
+\toprule
+pipeline & $\Delta$ 3B & $\Delta$ 7B & $\Delta$ 14B & $\Delta$ 32B & LLM calls / q \\
+\midrule
+Direct (71.3 / 75.3 / 84.0 / 88.7\%) & 0 & 0 & 0 & 0 & 1.0 \\
+Blind-gate reflection & $-0.3$ & $+1.3$ & $-1.3$ & $-0.3$ & 1.5 \\
+Always RAG, full-text, raw context & \textcolor{bad}{$-5.7$} & $-1.3$ & \textcolor{bad}{$-5.0$} & \textcolor{bad}{$-4.0$} & 2.0 \\
+Always RAG, full-text, filtered & $-3.7$ & $-2.0$ & $-4.0$ & $-3.7$ & 1.82 \\
+Router-RAG, full-text, filtered & $-1.3$ & $-1.0$ & $-2.7$ & $-2.0$ & 1.27--1.40 \\
+Full design (router $\to$ RAG $\to$ reflect $\to$ abstain) & $-1.3$ & $-1.0$ & $-3.7$ & $-3.0$ & 1.85--1.99 \\
+Confidence-gated cascade & 0.0 & $+0.3$ & 0.0 & $-1.3$ & 1.12--1.56 \\
+Learned selector over all passes & 0.0 & 0.0 & $+0.3$ & $-0.7$ & 5.34 \\
+\midrule
+\textit{Oracle: any pass correct (ceiling)} & \textcolor{good}{$+8.0$} & \textcolor{good}{$+5.7$} & \textcolor{good}{$+3.7$} & \textcolor{good}{$+2.7$} & 13 \\
+\bottomrule
+\end{tabular}
+\caption{Change in Test accuracy (points) against the direct answer. Red: the 95\% interval excludes 0. With working retrieval, always-on context breaks about 2.5$\times$ as many answers as it fixes (80 broken, 32 fixed across sizes). The one positive interval, 7B reflection at $+1.3$ (4 fixed, 0 broken), clears 0 by only 0.3 points. Across about 380 comparisons, that is noise.}
+\end{table}
+
+Two things stand out. First, \textbf{routing limits the damage but adds nothing}: every routed pipeline stays at or below answering directly.
+Second, \textbf{the ceiling is real}: for 2.7--8.0\% of Test questions, at least one existing pass is right where the direct answer is wrong.
+But neither a pre-hoc selector (trained on 2,400 Train rows) nor a post-hoc selector that sees every pass's output captures any of it.
+The signals we have do not predict \emph{which} intervention will help.
+
+\section{Better retrieval does not rescue it}
+
+The obvious objection is ``your retriever is bad.'' So I tried seven replacement designs (R0--R6) on all four sizes:
+
+\begin{itemize}[leftmargin=14pt]
+  \item \textbf{R1} full-article Wikipedia: 33.1M chunks, BM25, dense \texttt{bge-base}, optional \texttt{bge-reranker}.
+  \item \textbf{R2} option-aware queries: the question plus each option as its own query, merged and reranked.
+  \item \textbf{R3} a medical corpus in the style of MedRAG~\cite{xiong2024medrag}: textbooks, StatPearls and PubMed, 24.4M snippets in total, with MedCPT~\cite{jin2023medcpt} dense retrieval and its cross-encoder.
+  \item \textbf{R4} the ARC science corpus (14.6M sentences). \quad \textbf{R5} generate-then-read: the model writes its own background first.
+  \item \textbf{R6} an oracle: SciQ's gold support paragraph. This is the upper bound for ``perfect retrieval''.
+\end{itemize}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, width=0.62\textwidth, height=7.2cm,
+  bar width=5pt, enlarge y limits=0.07,
+  xmin=-7, xmax=1.5,
+  xlabel={mean Test $\Delta$ accuracy vs.\ direct answer (points, 4 sizes)},
+  symbolic y coords={R6 oracle SciQ passage,R5 generate-then-read,R4 ARC dense,R3 textbooks+StatPearls hybrid,R3 MedCorp dense+CE,R2 option-aware,R1 dense+reranker,R1 dense,R0 current},
+  ytick=data, yticklabel style={font=\footnotesize},
+  xticklabel style={font=\footnotesize}, xlabel style={font=\small},
+  legend style={at={(0.5,-0.2)},anchor=north,font=\footnotesize,draw=none,legend columns=2,/tikz/every even column/.append style={column sep=8pt}},
+  extra x ticks={0}, extra x tick style={grid=major, grid style={ink,thin}, tick label style={opacity=0}},
+  axis line style={gray1}, tick style={gray1},
+]
+\addplot[fill=bad!70, draw=none] coordinates {
+ (-3.3,R0 current) (-2.3,R1 dense) (-3.6,R1 dense+reranker) (-6.4,R2 option-aware)
+ (-2.4,R3 MedCorp dense+CE) (-2.6,R3 textbooks+StatPearls hybrid) (-3.1,R4 ARC dense)
+ (-0.8,R5 generate-then-read) (0.8,R6 oracle SciQ passage)};
+\addplot[fill=accent!70, draw=none] coordinates {
+ (-0.6,R0 current) (0.0,R1 dense) (-0.4,R1 dense+reranker) (-0.3,R2 option-aware)
+ (-0.5,R3 MedCorp dense+CE) (-0.2,R3 textbooks+StatPearls hybrid) (-0.8,R4 ARC dense)
+ (0.1,R5 generate-then-read) (0.4,R6 oracle SciQ passage)};
+\legend{always retrieve, entropy gate (fitted on Validation)}
+\end{axis}
+\end{tikzpicture}
+\caption{Every real retriever loses accuracy when always on. A confidence gate brings each one back to about zero, mostly by retrieving on only 2--16\% of questions. Only the oracle passage stays positive.}
+\end{figure}
+
+\textbf{Why?} The answer is rarely in the context. On Test, the gold option's text appears in the top 3 passages for 8.9\% of questions with R0, 14.4\% with R1 dense, and 7.0--10.0\% with R3.
+On the questions the model actually gets wrong, R1 dense finds it only 5--6\% of the time. And context only helps when it holds the answer:
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{answer in context} & \multicolumn{2}{c}{answer absent} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+retriever & fixed & broken & fixed & broken \\
+\midrule
+R1 Wikipedia dense & \textcolor{good}{11} & 1 & 56 & \textcolor{bad}{103} \\
+R3 MedCorp dense & \textcolor{good}{5} & 1 & 54 & \textcolor{bad}{92} \\
+\bottomrule
+\end{tabular}
+\caption{Answers fixed and broken by always-on context, pooled over Validation, Test and all four sizes. ``Answer in context'' means the gold option's text is in the passages and no distractor's is. When the passage holds the answer, context helps by a wide margin, but that is only about 10\% of questions. When it doesn't, context breaks about twice as many answers as it fixes. This matches earlier findings that irrelevant context distracts LLMs~\cite{shi2023distracted}.}
+\end{table}
+
+The benchmarks matter too. AQUA-RAT is algebra and ReClor ships its own passage, so there is nothing to retrieve.
+MedQA questions are clinical vignettes whose answers rarely appear verbatim in any corpus: the 24.4M-snippet medical corpus found the gold text for only 1--6\% of MedQA questions, no more than Wikipedia (5\%).
+
+\begin{lesson}{Lesson 2: measure whether the context contains the answer}
+Split your RAG evaluation by ``context contains the answer'' vs.\ ``it doesn't.'' If the first bucket is small, a better generator or prompt won't save you.
+Fix recall first, or retrieve less.
+\end{lesson}
+
+\section{A Validation gain that reversed on Test}
+
+The medical corpus was built for MedQA. On Validation, textbooks + StatPearls with dense retrieval and a cross-encoder looked like a clear win:
+\textbf{+8 points on MedQA, positive at all four model sizes}. On Test, the same configuration gave \textbf{$-$5.5 points, negative at all four}.
+A per-source gate fitted on Validation switched MedQA retrieval on in 19 of 32 R3 configurations and lost on Test every time ($-3.7$ to $0.0$).
+
+With 50 MedQA questions per split, one question is 2 points. ``Positive at every model size'' sounds robust, but the four sizes share the same 50 questions, so it is one noisy sample seen four times.
+
+\begin{lesson}{Lesson 3: per-slice wins on small eval sets are noise until proven otherwise}
+Agreement across model sizes is not independent evidence when they share the same questions.
+If a slice has 50 examples, either pool splits with cross-validation, or treat any effect under about 10 points as unresolved.
+\end{lesson}
+
+\section{What does work: knowing when you're wrong}
+
+The dependable result is detection. The entropy of the answer-letter distribution from a single forward pass flags wrong answers as well as the 22-feature learned router, and far better than asking the model how confident it is:
+
+\begin{table}[h]
+\centering\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+& 3B & 7B & 14B & 32B \\
+\midrule
+AUROC, label entropy (1 pass) & \textbf{0.828} & \textbf{0.913} & \textbf{0.869} & \textbf{0.843} \\
+AUROC, router (LR / XGB) & 0.808 / 0.822 & 0.869 / 0.880 & 0.852 / 0.850 & 0.840 / 0.845 \\
+AUROC, self-reported confidence & 0.709 & 0.660 & 0.711 & 0.694 \\
+\midrule
+Accuracy on most confident 50\% & 93\% & 99--100\% & 99--100\% & 99--100\% \\
+\bottomrule
+\end{tabular}
+\caption{Error detection on Test. Entropy and router AUROCs come from different inference runs (the router was not retrained on the re-run), so compare them loosely. The gap to self-reported confidence is large either way.}
+\end{table}
+
+Every abstention policy I tried (reflection with a NOT\_SURE option, a learned selector, a confidence cascade) landed within about 1 point of simply thresholding the direct pass's entropy at the same coverage.
+Reflection and retrieval change too few answers to move the risk--coverage curve.
+This is consistent with prior work showing that models ``mostly know what they know''~\cite{kadavath2022know} and that uncertainty from the output distribution is a strong hallucination signal~\cite{farquhar2024semantic}.
+
+\section{Engineering and cost}
+
+\begin{itemize}[leftmargin=14pt]
+  \item \textbf{Indexes.} Wikipedia: 33.1M chunks (BM25 in 3.5k CPU-seconds; \texttt{bge-base} embeddings in 5 GPU-hours, about 51\,GB). Medical corpus: 24.4M snippets in 61 parts (about 37\,GB of fp16 embeddings). ARC: 14.6M sentences.
+  \item \textbf{Retrieval at scale.} About 3,300 queries per corpus: BM25 in 2--3 minutes on 41--61 CPU containers, exact dense search in 2--5 minutes on CPU, and 150k+ cross-encoder pairs in 1.5--7 minutes.
+  \item \textbf{Serverless GPUs (Modal).} The full medical-corpus run (embeddings, retrieval, contexts, 64 inference runs, NLI scoring) took 2.6 hours on L4s plus one L40S for the 32B model.
+  \item \textbf{What went wrong.} H100s were the main cost driver early on. Moving to L4/L40S-class GPUs and running query encoding and dense search on CPU cut cost. A detached orchestrator was cancelled mid-run and lost in-flight jobs. Spawning it on a deployed app, and making every stage skip outputs already written, fixed that.
+\end{itemize}
+
+\section{Takeaways for people building RAG systems}
+
+\begin{enumerate}[leftmargin=16pt]
+  \item \textbf{Instrument retrieval like a dependency, not a feature.} Hit rate, answer-in-context rate and error counts belong on the same dashboard as accuracy. A silent failure can make your design look better than it is.
+  \item \textbf{RAG is not free accuracy.} If the model already knows the answer, or the corpus doesn't contain it, context mostly adds ways to be wrong.
+  \item \textbf{Confidence is cheap and good. Use it to decide, not to fix.} One forward pass tells you which answers are risky. What you do next (abstain, escalate to a bigger model, hand off to a human) matters more than reflection prompts. The obvious next experiment is a model cascade: answer with a small model and escalate high-entropy questions to a large one~\cite{chen2023frugalgpt}.
+  \item \textbf{Be suspicious of results that are too clean.} ``Same accuracy, 60\% fewer calls'' at all four sizes should have prompted a check of what the calls returned.
+\end{enumerate}
+
+\section{Limitations}
+
+Test is 300 questions (50 per source), so per-source effects under about 10 points are not resolvable.
+About 380 (option, gate, size) comparisons are reported without multiplicity correction.
+All results are for one model family (Qwen2.5), quantized to 4 bits, answering with a single letter and no chain of thought. Reasoning models and open-ended generation may behave differently.
+The benchmarks lean on reasoning and on knowledge the model already has. On knowledge-heavy open-domain QA, retrieval should matter more.
+None of the negative findings is new on its own: self-correction without external feedback is known to be weak~\cite{huang2024selfcorrect}, adaptive retrieval exists because always-on retrieval can hurt~\cite{mallen2023trust,asai2024selfrag,yan2024crag}, and irrelevant context is known to distract~\cite{shi2023distracted}.
+The value here is a controlled, end-to-end check of all of them in one pipeline, and the audit that showed how easily a broken component can look like a result.
+
+\vspace{4pt}
+\textbf{Code and data.} Everything, including per-question outputs, analysis scripts and the full report, is at
+\href{https://github.com/ved-2004/Router2Reflector}{github.com/ved-2004/Router2Reflector} (see \texttt{rag\_eval/REPORT.md}).
+
+\begin{thebibliography}{9}\small
+\bibitem{asai2024selfrag} A.~Asai, Z.~Wu, Y.~Wang, A.~Sil, H.~Hajishirzi. Self-RAG: Learning to retrieve, generate, and critique through self-reflection. \emph{ICLR}, 2024.
+\bibitem{chen2023frugalgpt} L.~Chen, M.~Zaharia, J.~Zou. FrugalGPT: How to use large language models while reducing cost and improving performance. \emph{arXiv:2305.05176}, 2023.
+\bibitem{farquhar2024semantic} S.~Farquhar, J.~Kossen, L.~Kuhn, Y.~Gal. Detecting hallucinations in large language models using semantic entropy. \emph{Nature}, 2024.
+\bibitem{huang2024selfcorrect} J.~Huang et al. Large language models cannot self-correct reasoning yet. \emph{ICLR}, 2024.
+\bibitem{jin2023medcpt} Q.~Jin et al. MedCPT: Contrastive pre-trained transformers with large-scale PubMed search logs for zero-shot biomedical information retrieval. \emph{Bioinformatics}, 2023.
+\bibitem{kadavath2022know} S.~Kadavath et al. Language models (mostly) know what they know. \emph{arXiv:2207.05221}, 2022.
+\bibitem{mallen2023trust} A.~Mallen et al. When not to trust language models: Investigating effectiveness of parametric and non-parametric memories. \emph{ACL}, 2023.
+\bibitem{shi2023distracted} F.~Shi et al. Large language models can be easily distracted by irrelevant context. \emph{ICML}, 2023.
+\bibitem{xiong2024medrag} G.~Xiong, Q.~Jin, Z.~Lu, A.~Zhang. Benchmarking retrieval-augmented generation for medicine. \emph{Findings of ACL}, 2024.
+\bibitem{yan2024crag} S.-Q.~Yan, J.-C.~Gu, Y.~Zhu, Z.-H.~Ling. Corrective retrieval augmented generation. \emph{arXiv:2401.15884}, 2024.
+\end{thebibliography}
+
+\end{document}

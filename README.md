@@ -1,5 +1,7 @@
 # When Should a Language Model Trust Itself: Routing and Reflection for Reliable Generation
 
+> **Technical write-up (Dec 2026):** [Our RAG Never Retrieved Anything](docs/R2R_technical_writeup.pdf): auditing this pipeline, why retrieval and reflection did not beat answering directly, and why answer entropy is the part that works. LaTeX source in [`docs/writeup/`](docs/writeup/).
+
 ## Router
 
 ### How to Set Up the Environment
